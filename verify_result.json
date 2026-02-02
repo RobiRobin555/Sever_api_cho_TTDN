@@ -1,0 +1,27 @@
+{
+  "filename": "signed_output.pdf",
+  "total_pages": 0,
+  "signature_count": 1,
+  "status": "VALID",
+  "status_message": "✅ Chữ ký số hợp lệ. Tài liệu chưa bị thay đổi.",
+  "signatures": [
+    {
+      "signature_index": 1,
+      "signer_name": "Nguyen Van A",
+      "organization": "Cong Ty Odoo Test",
+      "organizational_unit": null,
+      "email": null,
+      "country": "VN",
+      "state": null,
+      "locality": null,
+      "serial_number": "202396382089281292157702657941576608139318713836",
+      "issuer": "Nguyen Van A",
+      "signing_time": "2026-01-26 06:22:26 UTC",
+      "cert_valid_from": "2026-01-12 07:54:00 UTC",
+      "cert_valid_to": "2027-01-12 07:54:00 UTC",
+      "is_intact": true,
+      "is_valid": true,
+      "validation_summary": "Deep parse mode"
+    }
+  ]
+}

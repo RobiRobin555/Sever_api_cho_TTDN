@@ -1,0 +1,14 @@
+version: '3.8'
+
+services:
+  pdf-signer-api:
+    build: .
+    container_name: odoo_pdf_signer
+    ports:
+      - "8000:8000"
+    volumes:
+      # Map thư mục temp_files
+      - ./temp_files_host:/app/temp_files
+      # THÊM DÒNG NÀY: Map toàn bộ code hiện tại vào container
+      - .:/app
+    restart: unless-stopped

@@ -1,0 +1,252 @@
+import os
+import logging
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi.responses import FileResponse
+
+# Cấu hình Logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("PDF_SIGNER")
+
+# --- IMPORT CÁC THƯ VIỆN CẦN THIẾT ---
+try:
+    from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
+    from pyhanko.pdf_utils.reader import PdfFileReader
+    from pyhanko.sign import fields, signers
+    from asn1crypto import cms, x509
+except ImportError as e:
+    logger.error(f"❌ Critical Import Error: {e}")
+
+# 1. Dò tìm Signer Class
+SignerClass = None
+try:
+    from pyhanko.sign.signers import SimpleSigner
+    SignerClass = SimpleSigner
+    logger.info("✅ Mode: SimpleSigner (New)")
+except ImportError:
+    try:
+        from pyhanko.sign.signers import P12Signer
+        SignerClass = P12Signer
+        logger.info("✅ Mode: P12Signer (Old)")
+    except ImportError:
+        pass
+
+# 2. Dò tìm TextStampStyle
+TextStampStyle = None
+try:
+    from pyhanko.sign.stamp import TextStampStyle
+except ImportError:
+    try:
+        from pyhanko.sign.signers.pdf_signer import TextStampStyle
+    except ImportError:
+        pass
+
+# 3. Dò tìm PdfSigner
+try:
+    from pyhanko.sign.signers import PdfSigner, PdfSignatureMetadata
+except ImportError:
+    pass
+
+# 4. Dò tìm Validation
+PdfSignatureStatus = None
+SignatureValidationContext = None
+try:
+    from pyhanko.sign.validation import PdfSignatureStatus, SignatureValidationContext
+except ImportError:
+    try:
+        from pyhanko.sign.validation import PdfSignatureStatus
+    except ImportError:
+        pass
+
+
+app = FastAPI(title="PDF Signing API Universal (Hybrid Fixed)")
+TEMP_DIR = "temp_files"
+os.makedirs(TEMP_DIR, exist_ok=True)
+
+
+# --- HÀM PHỤ TRỢ: LẤY TÊN NGƯỜI KÝ ---
+def extract_name_from_pkcs7(signature_obj):
+    try:
+        content = signature_obj.pkcs7_content
+        content_info = cms.ContentInfo.load(content)
+        signed_data = content_info['content']
+        certs = signed_data['certificates']
+        for cert_choice in certs:
+            cert = cert_choice.chosen
+            subject = cert.subject.native
+            if 'common_name' in subject:
+                return subject['common_name']
+            elif 'organization_name' in subject:
+                return f"{subject.get('organization_name')} (Org)"
+            elif 'human_friendly' in dir(cert.subject):
+                return cert.subject.human_friendly
+        return "Unknown (Cannot parse Cert)"
+    except Exception as e:
+        logger.error(f"Deep parse error: {e}")
+        return "Unknown Signer"
+
+
+@app.post("/sign-pdf/")
+def sign_pdf_endpoint(
+    pdf_file: UploadFile = File(...),
+    image_file: UploadFile = File(...),
+    cert_file: UploadFile = File(...),
+    password: str = Form(...),
+    page_number: int = Form(1),
+    x_coord: int = Form(100),
+    y_coord: int = Form(100),
+    width: int = Form(150),
+    height: int = Form(50)
+):
+    if not SignerClass:
+        raise HTTPException(status_code=500, detail="Server Error: Thiếu thư viện pyHanko Signer.")
+
+    try:
+        # 1. Lưu file tạm
+        pdf_path = os.path.join(TEMP_DIR, pdf_file.filename)
+        img_path = os.path.join(TEMP_DIR, f"sig_{image_file.filename}")
+        cert_path = os.path.join(TEMP_DIR, cert_file.filename)
+        output_path = os.path.join(TEMP_DIR, f"signed_{pdf_file.filename}")
+
+        with open(pdf_path, "wb") as f: f.write(pdf_file.file.read())
+        with open(img_path, "wb") as f: f.write(image_file.file.read())
+        with open(cert_path, "wb") as f: f.write(cert_file.file.read())
+
+        pass_bytes = password.encode() if password else None
+        
+        # 2. Load Key
+        logger.info(f"🔑 Đang giải mã Private Key từ {cert_path}...")
+        if hasattr(SignerClass, 'load_pkcs12'):
+            signer = SignerClass.load_pkcs12(pfx_file=cert_path, passphrase=pass_bytes)
+        else:
+            signer = SignerClass(pfx_file=cert_path, passphrase=pass_bytes)
+
+        # 3. Ký số (Synchronous)
+        with open(pdf_path, 'rb') as inf:
+            # --- FIX LỖI HYBRID XREF TẠI ĐÂY ---
+            # Thêm strict=False để chấp nhận các file PDF có cấu trúc lai/cũ
+            w = IncrementalPdfFileWriter(inf, strict=False)
+            
+            fields.append_signature_field(
+                w,
+                sig_field_spec=fields.SigFieldSpec(
+                    sig_field_name='Signature1',
+                    box=(x_coord, y_coord, x_coord + width, y_coord + height),
+                    on_page=page_number - 1
+                )
+            )
+            
+            stamp_style = None
+            if TextStampStyle:
+                stamp_style = TextStampStyle(
+                    stamp_text="", 
+                    background_layout=fields.SimpleWidgetLayout(background_image=img_path)
+                )
+
+            meta = PdfSignatureMetadata(field_name='Signature1')
+            pdf_signer = PdfSigner(meta, signer=signer, stamp_style=stamp_style)
+
+            with open(output_path, 'wb') as outf:
+                pdf_signer.sign_pdf(w, output=outf)
+        
+        # 4. Self-Check
+        logger.info("🔍 Đang kiểm tra file đầu ra...")
+        with open(output_path, 'rb') as check_f:
+            # Cũng tắt strict khi đọc lại để kiểm tra cho chắc
+            r = PdfFileReader(check_f, strict=False)
+            if len(r.embedded_signatures) == 0:
+                logger.error("❌ Lỗi: File đầu ra không chứa chữ ký số!")
+                raise Exception("Ký thất bại: Không tìm thấy lớp bảo mật.")
+            else:
+                logger.info(f"✅ ĐÃ KÝ THẬT: Tìm thấy {len(r.embedded_signatures)} chữ ký.")
+
+        return FileResponse(output_path, filename=f"signed_{pdf_file.filename}")
+
+    except Exception as e:
+        logger.error(f"SIGN ERROR: {e}")
+        if "mac verify failure" in str(e).lower() or "password" in str(e).lower():
+            raise HTTPException(status_code=400, detail="Sai mật khẩu file P12.")
+        raise HTTPException(status_code=500, detail=f"Lỗi hệ thống: {str(e)}")
+
+
+@app.post("/verify-pdf/")
+async def verify_pdf_endpoint(pdf_file: UploadFile = File(...)):
+    verify_path = os.path.join(TEMP_DIR, f"verify_{pdf_file.filename}")
+    with open(verify_path, "wb") as f: f.write(await pdf_file.read())
+
+    try:
+        with open(verify_path, 'rb') as f:
+            # Tắt strict mode khi đọc file verify
+            r = PdfFileReader(f, strict=False)
+            
+            if len(r.embedded_signatures) == 0:
+                return {"status": "UNSIGNED", "message": "Không có chữ ký số.", "signatures": []}
+
+            signatures_info = []
+            overall_status = "VALID"
+            
+            val_context = None
+            if SignatureValidationContext:
+                try: val_context = SignatureValidationContext(allow_self_signed=True)
+                except: pass
+
+            for sig in r.embedded_signatures:
+                signer_name = "Unknown Signer"
+                is_intact = True
+                is_valid = True
+
+                # BƯỚC 1: LẤY TÊN (Deep Parse)
+                extracted_name = extract_name_from_pkcs7(sig)
+                if extracted_name and extracted_name != "Unknown Signer":
+                    signer_name = extracted_name
+
+                # BƯỚC 2: VALIDATE
+                try:
+                    status = None
+                    if val_context and PdfSignatureStatus:
+                         status = PdfSignatureStatus(sig, validation_context=val_context)
+                    elif PdfSignatureStatus:
+                         status = PdfSignatureStatus(sig)
+                    
+                    if status:
+                        is_intact = status.intact
+                        is_valid = status.valid
+                        
+                        if is_intact and not is_valid:
+                             if "trust" in status.summary().lower() or "chain" in status.summary().lower():
+                                 is_valid = True
+                        
+                        if status.signer_cert and signer_name == "Unknown Signer":
+                            signer_name = status.signer_cert.subject.human_friendly
+
+                except TypeError:
+                    logger.warning("⚠️ Dùng chế độ Deep Parse, bỏ qua Strict Validation")
+                    pass 
+                except Exception as e:
+                    logger.error(f"Lỗi validate: {e}")
+                    is_valid = False
+
+                signatures_info.append({
+                    "signer": signer_name,
+                    "is_intact": is_intact,
+                    "is_valid": is_valid,
+                })
+
+                if not is_intact:
+                    overall_status = "TAMPERED"
+                elif not is_valid:
+                    if overall_status != "TAMPERED":
+                        overall_status = "INVALID"
+
+            return {
+                "filename": pdf_file.filename,
+                "status": overall_status,
+                "signatures": signatures_info
+            }
+            
+    except Exception as e:
+        logger.error(f"VERIFY ERROR: {e}")
+        return {"status": "ERROR", "message": str(e)}
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)

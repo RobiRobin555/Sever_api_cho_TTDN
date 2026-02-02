@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+python-multipart
+asn1crypto
+Pillow
+reportlab
+uharfbuzz>=0.30.0 --only-binary=:all:
+pyhanko[crypto,image-support]>=0.20.0
